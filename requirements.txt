@@ -1,0 +1,22 @@
+# YOLO + Supervision 可视化工具
+
+## 环境依赖
+
+```
+pip install PyQt6 opencv-python supervision ultralytics numpy
+```
+
+## 功能特性
+
+- 支持 YOLOv8 和 YOLOv11 模型
+- 支持视频文件和视频流（RTSP/HTTP）
+- 多种 Supervision 标注器（检测框、热力图、轨迹、标签等）
+- 目标跟踪（ByteTrack）
+- 区域统计（划线/划区域）
+- CPU 运行模式
+
+## 运行
+
+```bash
+python main.py
+```

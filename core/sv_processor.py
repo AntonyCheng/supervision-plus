@@ -1,0 +1,499 @@
+# -*- coding: utf-8 -*-
+"""
+Supervision 处理模块 - 负责检测结果的标注、跟踪和统计
+"""
+
+import numpy as np
+import cv2
+from typing import Optional, List, Tuple
+import logging
+
+try:
+    import supervision as sv
+    from supervision.detection.core import Detections
+    from supervision.tracker.byte_tracker.core import ByteTrack
+except ImportError:
+    sv = None
+    ByteTrack = None
+
+from config import AnnotatorConfig, TrackerConfig, ZoneConfig
+
+logger = logging.getLogger(__name__)
+
+
+class SupervisionProcessor:
+    """Supervision 处理核心类"""
+
+    def __init__(
+        self,
+        annotator_config: AnnotatorConfig,
+        tracker_config: TrackerConfig,
+        zone_config: ZoneConfig
+    ):
+        self.annotator_config = annotator_config
+        self.tracker_config = tracker_config
+        self.zone_config = zone_config
+
+        # 初始化标注器
+        self._init_annotators()
+
+        # 初始化跟踪器
+        self._init_tracker()
+
+        # 轨迹历史
+        self.trace_history = {}
+
+        # 区域统计
+        self.zone_stats = {
+            'line_crossing_in': 0,
+            'line_crossing_out': 0,
+            'zone_current': 0,
+            'zone_total_enter': 0,
+            'zone_total_exit': 0
+        }
+
+    def _init_annotators(self):
+        """初始化标注器"""
+        if sv is None:
+            logger.error("未安装 supervision 库，请运行: pip install supervision")
+            return
+
+        thickness = self.annotator_config.box_thickness
+        box_style = getattr(self.annotator_config, 'box_style', 'box')
+
+        self.box_annotator = self._create_box_annotator(box_style, thickness)
+        self.label_annotator = sv.LabelAnnotator()
+        self.heatmap_annotator = sv.HeatMapAnnotator()
+        self.trace_annotator = sv.TraceAnnotator()
+        self.mask_annotator = sv.MaskAnnotator()
+        self.polygon_annotator = sv.PolygonAnnotator()
+
+    def _create_box_annotator(self, box_style: str, thickness: int):
+        """根据样式名称创建对应的检测框标注器"""
+        if box_style == "box":
+            return sv.BoxAnnotator(thickness=thickness)
+        elif box_style == "round_box":
+            return sv.RoundBoxAnnotator(thickness=thickness)
+        elif box_style == "corner":
+            return sv.BoxCornerAnnotator(thickness=thickness)
+        elif box_style == "circle":
+            return sv.CircleAnnotator()
+        elif box_style == "triangle":
+            return sv.TriangleAnnotator()
+        elif box_style == "ellipse":
+            return sv.EllipseAnnotator(thickness=thickness)
+        elif box_style == "percentage_bar":
+            return sv.PercentageBarAnnotator()
+        else:
+            return sv.BoxAnnotator(thickness=thickness)
+
+    def _init_tracker(self):
+        """初始化跟踪器"""
+        if ByteTrack is None:
+            return
+
+        self.tracker = ByteTrack(
+            track_activation_threshold=self.tracker_config.track_activation_threshold,
+            lost_track_buffer=self.tracker_config.lost_track_buffer,
+            minimum_matching_threshold=self.tracker_config.minimum_matching_threshold,
+            frame_rate=30
+        )
+
+    def reset_tracker(self):
+        """重置跟踪器状态"""
+        if hasattr(self, 'tracker') and self.tracker:
+            self.tracker.reset()
+        self.trace_history = {}
+        self.zone_stats = {
+            'line_crossing_in': 0,
+            'line_crossing_out': 0,
+            'zone_current': 0,
+            'zone_total_enter': 0,
+            'zone_total_exit': 0
+        }
+
+    def update_annotator_config(self, config: AnnotatorConfig):
+        """更新标注器配置"""
+        self.annotator_config = config
+        # 重新初始化标注器以应用新的线宽等配置
+        self._init_annotators()
+
+    def update_tracker_config(self, config: TrackerConfig):
+        """更新跟踪器配置"""
+        self.tracker_config = config
+        self._init_tracker()
+
+    def update_zone_config(self, config: ZoneConfig):
+        """更新区域配置"""
+        self.zone_config = config
+        self.reset_zone_stats()
+
+    def reset_zone_stats(self):
+        """重置区域统计"""
+        self.zone_stats = {
+            'line_crossing_in': 0,
+            'line_crossing_out': 0,
+            'zone_current': 0,
+            'zone_total_enter': 0,
+            'zone_total_exit': 0
+        }
+
+    def convert_yolo_result(self, yolo_result) -> Optional[Detections]:
+        """
+        将 YOLO 结果转换为 Supervision Detections 格式
+
+        Args:
+            yolo_result: YOLO 推理结果
+
+        Returns:
+            Supervision Detections 对象
+        """
+        if sv is None or yolo_result is None:
+            return None
+
+        try:
+            detections = sv.Detections.from_ultralytics(yolo_result)
+            return detections
+        except Exception as e:
+            logger.error(f"转换检测结果失败: {e}")
+            return None
+
+    def track_detections(self, detections: Detections) -> Detections:
+        """
+        对检测结果进行跟踪
+
+        Args:
+            detections: 检测结果
+
+        Returns:
+            带跟踪ID的检测结果
+        """
+        if not self.tracker_config.enabled:
+            return detections
+
+        if not hasattr(self, 'tracker') or self.tracker is None:
+            return detections
+
+        try:
+            tracked_detections = self.tracker.update_with_detections(detections)
+            return tracked_detections
+        except Exception as e:
+            logger.error(f"跟踪失败: {e}")
+            return detections
+
+    def process(
+        self,
+        frame: np.ndarray,
+        detections: Detections,
+        class_names: List[str]
+    ) -> Tuple[np.ndarray, dict]:
+        """
+        处理帧，执行所有选中的标注功能
+
+        Args:
+            frame: 原始帧
+            detections: 检测结果
+            class_names: 类别名称列表
+
+        Returns:
+            (处理后的帧, 统计信息)
+        """
+        annotated_frame = frame.copy()
+        stats = self._collect_stats(detections)
+
+        # 如果启用跟踪，先进行跟踪
+        if self.tracker_config.enabled:
+            detections = self.track_detections(detections)
+
+        # 应用热力图（如果启用）
+        if self.annotator_config.show_heatmap:
+            annotated_frame = self.heatmap_annotator.annotate(
+                scene=annotated_frame,
+                detections=detections
+            )
+
+        # 应用轨迹（如果启用）- 需要启用跟踪器
+        if self.annotator_config.show_trace and self.tracker_config.enabled:
+            annotated_frame = self.trace_annotator.annotate(
+                scene=annotated_frame,
+                detections=detections
+            )
+
+        # 应用检测框
+        if self.annotator_config.show_box:
+            annotated_frame = self.box_annotator.annotate(
+                scene=annotated_frame,
+                detections=detections
+            )
+
+        # 应用标签
+        if self.annotator_config.show_label and len(detections) > 0:
+            labels = self._generate_labels(detections, class_names)
+            annotated_frame = self.label_annotator.annotate(
+                scene=annotated_frame,
+                detections=detections,
+                labels=labels
+            )
+
+        # 应用分割掩码
+        if self.annotator_config.show_mask:
+            annotated_frame = self.mask_annotator.annotate(
+                scene=annotated_frame,
+                detections=detections
+            )
+
+        # 绘制区域/线条（如果有）
+        annotated_frame = self._draw_zone_overlay(annotated_frame)
+
+        # 区域统计
+        stats = self._update_zone_stats(detections, stats)
+
+        return annotated_frame, stats
+
+    def _generate_labels(
+        self,
+        detections: Detections,
+        class_names: List[str]
+    ) -> List[str]:
+        """生成标签文本"""
+        labels = []
+
+        for i, (class_id, confidence) in enumerate(
+            zip(detections.class_id, detections.confidence)
+        ):
+            # 类别名称
+            if class_names and class_id < len(class_names):
+                name = class_names[class_id]
+            else:
+                name = f"class_{class_id}"
+
+            # 跟踪ID
+            if hasattr(detections, 'tracker_id') and detections.tracker_id is not None:
+                tracker_id = detections.tracker_id[i]
+                if tracker_id >= 0:
+                    label = f"#{tracker_id} {name} {confidence:.2f}"
+                else:
+                    label = f"{name} {confidence:.2f}"
+            else:
+                label = f"{name} {confidence:.2f}"
+
+            labels.append(label)
+
+        return labels
+
+    def _collect_stats(self, detections: Detections) -> dict:
+        """收集统计信息"""
+        stats = {
+            'total_detections': len(detections),
+            'detections_by_class': {}
+        }
+
+        if len(detections) > 0 and hasattr(detections, 'class_id'):
+            unique, counts = np.unique(detections.class_id, return_counts=True)
+            for class_id, count in zip(unique, counts):
+                if len(class_names_c := []) and class_id < len(class_names_c):
+                    class_name = class_names_c[class_id]
+                else:
+                    class_name = f"class_{class_id}"
+                stats['detections_by_class'][class_name] = int(count)
+
+        return stats
+
+    def _update_zone_stats(self, detections: Detections, stats: dict) -> dict:
+        """更新区域统计"""
+        if not hasattr(detections, 'tracker_id') or detections.tracker_id is None:
+            stats['zone_stats'] = self.zone_stats.copy()
+            return stats
+
+        zone_type = self.zone_config.zone_type
+        zone_points = self.zone_config.zone_points
+
+        if zone_type == "none" or not zone_points:
+            stats['zone_stats'] = self.zone_stats.copy()
+            return stats
+
+        # 遍历每个检测目标
+        for i, tracker_id in enumerate(detections.tracker_id):
+            if tracker_id < 0:
+                continue
+
+            # 获取检测框中心点
+            x1, y1, x2, y2 = detections.xyxy[i]
+            center_x = (x1 + x2) / 2
+            center_y = (y1 + y2) / 2
+            center = (center_x, center_y)
+
+            # 获取上一帧位置
+            if tracker_id not in self.trace_history:
+                self.trace_history[tracker_id] = {
+                    'last_center': center,
+                    'in_zone': False,
+                    'crossed_line': False
+                }
+                self.trace_history[tracker_id]['in_zone'] = self._is_point_in_zone(center, zone_points, zone_type)
+                continue
+
+            history = self.trace_history[tracker_id]
+            last_center = history['last_center']
+
+            if zone_type == "line":
+                # 越线检测
+                direction = self._check_line_crossing(last_center, center, zone_points)
+                if direction == "in":
+                    self.zone_stats['line_crossing_in'] += 1
+                elif direction == "out":
+                    self.zone_stats['line_crossing_out'] += 1
+
+            elif zone_type == "polygon":
+                # 区域检测
+                was_in_zone = history['in_zone']
+                is_in_zone = self._is_point_in_zone(center, zone_points, zone_type)
+
+                if not was_in_zone and is_in_zone:
+                    self.zone_stats['zone_total_enter'] += 1
+                elif was_in_zone and not is_in_zone:
+                    self.zone_stats['zone_total_exit'] += 1
+
+                history['in_zone'] = is_in_zone
+
+            # 更新历史位置
+            history['last_center'] = center
+
+        # 计算当前区域内的目标数量
+        if zone_type == "polygon" and zone_points:
+            in_zone_count = sum(1 for h in self.trace_history.values() if h.get('in_zone', False))
+            self.zone_stats['zone_current'] = in_zone_count
+
+        stats['zone_stats'] = self.zone_stats.copy()
+        return stats
+
+    def _is_point_in_zone(self, point: Tuple[float, float], zone_points: list, zone_type: str) -> bool:
+        """检查点是否在区域内"""
+        import cv2
+        if zone_type == "line":
+            return False
+        if len(zone_points) < 3:
+            return False
+        polygon = np.array(zone_points, dtype=np.int32)
+        return cv2.pointPolygonTest(polygon, point, False) >= 0
+
+    def _check_line_crossing(
+        self,
+        old_center: Tuple[float, float],
+        new_center: Tuple[float, float],
+        line_points: list
+    ) -> Optional[str]:
+        """检测越线方向"""
+        if len(line_points) < 2:
+            return None
+
+        line_start = np.array(line_points[0])
+        line_end = np.array(line_points[-1])
+        old_pt = np.array(old_center)
+        new_pt = np.array(new_center)
+
+        # 向量叉积判断方向
+        line_vec = line_end - line_start
+        old_vec = old_pt - line_start
+        new_vec = new_pt - line_start
+
+        cross_old = np.cross(line_vec, old_vec)
+        cross_new = np.cross(line_vec, new_vec)
+
+        if cross_old * cross_new < 0:
+            move_dir = new_pt - old_pt
+            if np.cross(line_vec, move_dir) > 0:
+                return "in"
+            else:
+                return "out"
+        return None
+
+    def _draw_zone_overlay(self, frame: np.ndarray) -> np.ndarray:
+        """在帧上绘制区域/线条"""
+        zone_type = self.zone_config.zone_type
+        zone_points = self.zone_config.zone_points
+
+        if zone_type == "none" or not zone_points:
+            return frame
+
+        result = frame.copy()
+
+        if zone_type == "line" and len(zone_points) >= 2:
+            cv2.line(result, zone_points[0], zone_points[1], (0, 255, 0), 2)
+            cv2.circle(result, zone_points[0], 8, (0, 255, 0), -1)
+            cv2.circle(result, zone_points[1], 8, (0, 255, 0), -1)
+            in_count = self.zone_stats.get('line_crossing_in', 0)
+            out_count = self.zone_stats.get('line_crossing_out', 0)
+            cv2.putText(result, f"IN: {in_count}  OUT: {out_count}",
+                       (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
+
+        elif zone_type == "polygon" and len(zone_points) >= 3:
+            pts = np.array(zone_points, dtype=np.int32)
+            overlay = result.copy()
+            cv2.fillPoly(overlay, [pts], (255, 0, 0))
+            cv2.addWeighted(overlay, 0.3, result, 0.7, 0, result)
+            cv2.polylines(result, [pts], True, (255, 0, 0), 2)
+            enter_count = self.zone_stats.get('zone_total_enter', 0)
+            exit_count = self.zone_stats.get('zone_total_exit', 0)
+            current = self.zone_stats.get('zone_current', 0)
+            cv2.putText(result, f"IN: {enter_count}  OUT: {exit_count}  NOW: {current}",
+                       (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 0), 2)
+
+        return result
+
+
+class AnnotatorFactory:
+    """标注器工厂类"""
+
+    @staticmethod
+    def create_box_annotator(
+        thickness: int = 2,
+        color: Tuple[int, int, int] = (0, 255, 0)
+    ) -> sv.BoxAnnotator:
+        """创建矩形框标注器"""
+        return sv.BoxAnnotator(thickness=thickness, color=color)
+
+    @staticmethod
+    def create_round_box_annotator(
+        thickness: int = 2,
+        color: Tuple[int, int, int] = (0, 255, 0)
+    ) -> sv.RoundBoxAnnotator:
+        """创建圆角框标注器"""
+        return sv.RoundBoxAnnotator(thickness=thickness, color=color)
+
+    @staticmethod
+    def create_label_annotator(
+        text_scale: float = 0.5,
+        text_thickness: int = 1
+    ) -> sv.LabelAnnotator:
+        """创建标签标注器"""
+        return sv.LabelAnnotator(
+            text_scale=text_scale,
+            text_thickness=text_thickness
+        )
+
+    @staticmethod
+    def create_heatmap_annotator(
+        radius: int = 10,
+        sigma: float = 2.0,
+        opacity: float = 0.5
+    ) -> sv.HeatMapAnnotator:
+        """创建热力图标注器"""
+        return sv.HeatMapAnnotator(
+            radius=radius,
+            sigma=sigma,
+            opacity=opacity
+        )
+
+    @staticmethod
+    def create_trace_annotator(
+        position: sv.Position = sv.Position.TOP_CENTER,
+        trace_length: int = 30,
+        thickness: int = 2
+    ) -> sv.TraceAnnotator:
+        """创建轨迹标注器"""
+        return sv.TraceAnnotator(
+            position=position,
+            trace_length=trace_length,
+            thickness=thickness
+        )

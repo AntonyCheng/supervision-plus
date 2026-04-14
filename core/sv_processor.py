@@ -66,7 +66,8 @@ class SupervisionProcessor:
         self.box_annotator = self._create_box_annotator(box_style, thickness)
         self.label_annotator = sv.LabelAnnotator()
         self.heatmap_annotator = sv.HeatMapAnnotator()
-        self.trace_annotator = sv.TraceAnnotator()
+        # 轨迹：显式限制轨迹长度，避免无限累积
+        self.trace_annotator = sv.TraceAnnotator(trace_length=30, thickness=thickness)
         self.mask_annotator = sv.MaskAnnotator()
         self.polygon_annotator = sv.PolygonAnnotator()
 
@@ -238,15 +239,33 @@ class SupervisionProcessor:
         Returns:
             (处理后的帧, 统计信息)
         """
-        annotated_frame = frame.copy()
         stats = self._collect_stats(detections)
 
-        # 应用类别过滤
+        # 先应用类别过滤和跟踪（不需要帧数据）
         detections = self.filter_detections(detections)
-
-        # 如果启用跟踪，先进行跟踪
         if self.tracker_config.enabled:
             detections = self.track_detections(detections)
+
+        # 如果没有任何标注需求，直接返回原帧
+        needs_annotation = (
+            self.annotator_config.show_heatmap or
+            self.annotator_config.show_trace or
+            self.annotator_config.show_box or
+            self.annotator_config.show_label or
+            self.annotator_config.show_mask or
+            (self.zone_config.zone_type != "none" and self.zone_config.zone_points)
+        )
+        if not needs_annotation:
+            return frame.copy(), stats
+
+        # 如果过滤后无检测结果且无热力图/轨迹，只返回区域信息
+        if len(detections) == 0 and not self.annotator_config.show_heatmap:
+            annotated_frame = self._draw_zone_overlay(frame)
+            stats = self._update_zone_stats(detections, stats)
+            return annotated_frame, stats
+
+        # 统一复制一次帧，后续标注器原地修改
+        annotated_frame = frame.copy()
 
         # 应用热力图（如果启用）
         if self.annotator_config.show_heatmap:
@@ -255,8 +274,9 @@ class SupervisionProcessor:
                 detections=detections
             )
 
-        # 应用轨迹（如果启用）- 需要启用跟踪器
-        if self.annotator_config.show_trace and self.tracker_config.enabled:
+        # 应用轨迹（如果启用）- 需要启用跟踪器且有tracker_id
+        if (self.annotator_config.show_trace and self.tracker_config.enabled
+                and hasattr(detections, 'tracker_id') and detections.tracker_id is not None):
             annotated_frame = self.trace_annotator.annotate(
                 scene=annotated_frame,
                 detections=detections
@@ -299,30 +319,36 @@ class SupervisionProcessor:
         class_names: List[str]
     ) -> List[str]:
         """生成标签文本"""
-        labels = []
+        if len(detections) == 0:
+            return []
 
-        for i, (class_id, confidence) in enumerate(
-            zip(detections.class_id, detections.confidence)
-        ):
-            # 类别名称
-            if class_names and class_id < len(class_names):
-                name = class_names[class_id]
-            else:
-                name = f"class_{class_id}"
+        # 批量获取类别名称
+        class_ids = detections.class_id
+        confidences = detections.confidence
 
-            # 跟踪ID
-            if hasattr(detections, 'tracker_id') and detections.tracker_id is not None:
-                tracker_id = detections.tracker_id[i]
-                if tracker_id >= 0:
-                    label = f"#{tracker_id} {name} {confidence:.2f}"
-                else:
-                    label = f"{name} {confidence:.2f}"
-            else:
-                label = f"{name} {confidence:.2f}"
+        # 使用 numpy 向量化处理
+        valid_mask = class_ids < len(class_names)
+        names = np.where(
+            valid_mask,
+            np.array(class_names, dtype=object)[class_ids],
+            np.array([f"class_{cid}" for cid in class_ids], dtype=object)
+        )
 
-            labels.append(label)
+        # 格式化置信度
+        conf_strs = np.array([f"{c:.2f}" for c in confidences], dtype=object)
 
-        return labels
+        # 跟踪ID处理
+        if hasattr(detections, 'tracker_id') and detections.tracker_id is not None:
+            tracker_ids = detections.tracker_id
+            # 有有效跟踪ID的格式: "#id name conf"
+            mask = tracker_ids >= 0
+            labels = np.empty(len(detections), dtype=object)
+            labels[mask] = "#" + tracker_ids[mask].astype(str) + " " + names[mask] + " " + conf_strs[mask]
+            labels[~mask] = names[~mask] + " " + conf_strs[~mask]
+        else:
+            labels = names + " " + conf_strs
+
+        return labels.tolist()
 
     def _collect_stats(self, detections: Detections) -> dict:
         """收集统计信息"""

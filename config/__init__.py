@@ -51,6 +51,17 @@ class ZoneConfig:
 
 
 @dataclass
+class FilterConfig:
+    """类别过滤配置"""
+    enabled: bool = False  # 是否启用过滤
+    selected_classes: List[int] = None  # 选中的类别 ID 列表
+
+    def __post_init__(self):
+        if self.selected_classes is None:
+            self.selected_classes = []
+
+
+@dataclass
 class VideoConfig:
     """视频配置"""
     source_type: str = "file"  # file 或 stream
@@ -68,6 +79,7 @@ class Config:
         self.tracker = TrackerConfig()
         self.zone = ZoneConfig()
         self.video = VideoConfig()
+        self.filter = FilterConfig()
 
     def reset(self):
         """重置所有配置为默认值"""
@@ -76,6 +88,7 @@ class Config:
         self.tracker = TrackerConfig()
         self.zone = ZoneConfig()
         self.video = VideoConfig()
+        self.filter = FilterConfig()
 
 
 # 全局配置实例

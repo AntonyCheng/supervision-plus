@@ -16,7 +16,7 @@ except ImportError:
     sv = None
     ByteTrack = None
 
-from config import AnnotatorConfig, TrackerConfig, ZoneConfig
+from config import AnnotatorConfig, TrackerConfig, ZoneConfig, FilterConfig
 
 logger = logging.getLogger(__name__)
 
@@ -28,11 +28,13 @@ class SupervisionProcessor:
         self,
         annotator_config: AnnotatorConfig,
         tracker_config: TrackerConfig,
-        zone_config: ZoneConfig
+        zone_config: ZoneConfig,
+        filter_config: FilterConfig = None
     ):
         self.annotator_config = annotator_config
         self.tracker_config = tracker_config
         self.zone_config = zone_config
+        self.filter_config = filter_config or FilterConfig()
 
         # 初始化标注器
         self._init_annotators()
@@ -138,6 +140,44 @@ class SupervisionProcessor:
             'zone_total_exit': 0
         }
 
+    def filter_detections(self, detections: Detections) -> Detections:
+        """
+        根据类别过滤检测结果
+
+        Args:
+            detections: 检测结果
+
+        Returns:
+            过滤后的检测结果
+        """
+        if not self.filter_config.enabled:
+            return detections
+
+        if len(detections) == 0:
+            return detections
+
+        # 如果没有选中任何类别，返回空检测结果
+        if not self.filter_config.selected_classes:
+            return sv.Detections(
+                xyxy=np.empty((0, 4), dtype=np.float64),
+                mask=np.empty((0, *detections.orig_shape), dtype=np.uint8) if detections.mask is not None else None,
+                class_id=np.array([], dtype=np.int32),
+                confidence=np.array([], dtype=np.float64),
+                tracker_id=None
+            )
+
+        try:
+            mask = np.isin(detections.class_id, self.filter_config.selected_classes)
+            filtered_detections = detections[mask]
+            return filtered_detections
+        except Exception as e:
+            logger.error(f"过滤检测结果失败: {e}")
+            return detections
+
+    def update_filter_config(self, config: FilterConfig):
+        """更新过滤配置"""
+        self.filter_config = config
+
     def convert_yolo_result(self, yolo_result) -> Optional[Detections]:
         """
         将 YOLO 结果转换为 Supervision Detections 格式
@@ -200,6 +240,9 @@ class SupervisionProcessor:
         """
         annotated_frame = frame.copy()
         stats = self._collect_stats(detections)
+
+        # 应用类别过滤
+        detections = self.filter_detections(detections)
 
         # 如果启用跟踪，先进行跟踪
         if self.tracker_config.enabled:

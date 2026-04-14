@@ -14,12 +14,12 @@ from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QGridLayout, QGroupBox, QLabel, QPushButton, QSlider, QCheckBox,
     QRadioButton, QLineEdit, QTextEdit, QComboBox,
-    QFileDialog, QMessageBox, QFrame, QSizePolicy
+    QFileDialog, QMessageBox, QFrame, QSizePolicy, QScrollArea
 )
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QSize
 from PyQt6.QtGui import QImage, QPixmap, QFont
 
-from config import app_config, AnnotatorConfig, TrackerConfig, ZoneConfig, VideoConfig, ModelConfig
+from config import app_config, AnnotatorConfig, TrackerConfig, ZoneConfig, VideoConfig, ModelConfig, FilterConfig
 from core.video_source import VideoSource
 from core.yolo_model import YOLOModel
 from core.sv_processor import SupervisionProcessor
@@ -46,7 +46,8 @@ class VideoThread(QThread):
         self.sv_processor = SupervisionProcessor(
             app_config.annotator,
             app_config.tracker,
-            app_config.zone
+            app_config.zone,
+            app_config.filter
         )
         self.frame_count = 0
         self.skip_frames = 1
@@ -176,6 +177,7 @@ class VideoThread(QThread):
         self.sv_processor.update_annotator_config(app_config.annotator)
         self.sv_processor.update_tracker_config(app_config.tracker)
         self.sv_processor.update_zone_config(app_config.zone)
+        self.sv_processor.update_filter_config(app_config.filter)
 
 
 class ControlPanel(QWidget):
@@ -215,7 +217,11 @@ class ControlPanel(QWidget):
         tracker_group = self._create_tracker_group()
         main_layout.addWidget(tracker_group)
 
-        # 6. 播放控制
+        # 6. 类别过滤设置
+        filter_group = self._create_class_filter_group()
+        main_layout.addWidget(filter_group)
+
+        # 7. 播放控制
         playback_group = self._create_playback_group()
         main_layout.addWidget(playback_group)
 
@@ -426,6 +432,250 @@ class ControlPanel(QWidget):
         group.setLayout(layout)
         return group
 
+    def _create_class_filter_group(self) -> QGroupBox:
+        """创建类别过滤分组"""
+        group = QGroupBox("类别过滤")
+        main_layout = QVBoxLayout()
+
+        # 启用过滤开关
+        self.enable_filter_cb = QCheckBox("启用类别过滤")
+        self.enable_filter_cb.setChecked(app_config.filter.enabled)
+        self.enable_filter_cb.stateChanged.connect(self._on_filter_enabled_changed)
+        main_layout.addWidget(self.enable_filter_cb)
+
+        # 搜索框
+        search_layout = QHBoxLayout()
+        self.filter_search = QLineEdit()
+        self.filter_search.setPlaceholderText("搜索类别名称...")
+        self.filter_search.textChanged.connect(self._on_filter_search_changed)
+        self.filter_search.setEnabled(app_config.filter.enabled)
+        search_layout.addWidget(self.filter_search)
+
+        # 清除搜索按钮
+        clear_search_btn = QPushButton("×")
+        clear_search_btn.setFixedWidth(30)
+        clear_search_btn.clicked.connect(self._on_clear_search)
+        clear_search_btn.setEnabled(app_config.filter.enabled)
+        search_layout.addWidget(clear_search_btn)
+        self._clear_search_btn = clear_search_btn
+        main_layout.addLayout(search_layout)
+
+        # 全选/取消全选按钮
+        btn_layout = QHBoxLayout()
+        self.select_all_btn = QPushButton("全选")
+        self.select_all_btn.clicked.connect(self._on_select_all)
+        self.select_all_btn.setEnabled(app_config.filter.enabled)
+        self.select_all_btn.setMaximumWidth(80)
+
+        self.deselect_all_btn = QPushButton("取消全选")
+        self.deselect_all_btn.clicked.connect(self._on_deselect_all)
+        self.deselect_all_btn.setEnabled(app_config.filter.enabled)
+        self.deselect_all_btn.setMaximumWidth(80)
+
+        self.filter_count_label = QLabel("已选择: 0/0")
+        self.filter_count_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.filter_count_label.setStyleSheet("color: #666;")
+        btn_layout.addWidget(self.select_all_btn)
+        btn_layout.addWidget(self.deselect_all_btn)
+        btn_layout.addWidget(self.filter_count_label)
+        main_layout.addLayout(btn_layout)
+
+        # 类别标签容器（流式布局）
+        self.filter_container = QWidget()
+        self.filter_layout = QVBoxLayout()
+        self.filter_layout.setSpacing(4)
+        self.filter_container.setLayout(self.filter_layout)
+        self.filter_container.setMaximumHeight(150)
+        self.filter_container.setStyleSheet("QWidget { border: 1px solid #ddd; border-radius: 3px; padding: 5px; background-color: #fafafa; }")
+        main_layout.addWidget(self.filter_container)
+
+        group.setLayout(main_layout)
+        return group
+
+    def set_filter_enabled(self, enabled: bool):
+        """设置过滤功能启用状态"""
+        self.enable_filter_cb.setChecked(enabled)
+        app_config.filter.enabled = enabled
+        self.filter_search.setEnabled(enabled)
+        self._clear_search_btn.setEnabled(enabled)
+        self.select_all_btn.setEnabled(enabled)
+        self.deselect_all_btn.setEnabled(enabled)
+        self._update_filter_buttons()
+
+    def update_class_filter(self, class_names: list):
+        """
+        更新类别过滤按钮
+
+        Args:
+            class_names: 类别名称列表
+        """
+        # 清空现有按钮
+        while self.filter_layout.count():
+            child = self.filter_layout.takeAt(0)
+            if child.widget():
+                child.widget().deleteLater()
+
+        self._class_buttons = {}  # class_id -> QPushButton
+        self._class_names = class_names
+        self._search_text = ""
+
+        if not class_names:
+            no_class_label = QLabel("（未加载模型）")
+            no_class_label.setStyleSheet("color: gray; padding: 5px;")
+            self.filter_layout.addWidget(no_class_label)
+            self.filter_count_label.setText("已选择: 0/0")
+            return
+
+        # 创建流式布局包装器
+        flow_widget = QWidget()
+        flow_layout = QVBoxLayout()
+        flow_layout.setSpacing(4)
+        flow_layout.setContentsMargins(0, 0, 0, 0)
+
+        current_row = QHBoxLayout()
+        current_row.setSpacing(4)
+
+        for class_id, class_name in enumerate(class_names):
+            btn = QPushButton(class_name)
+            btn.setCheckable(True)
+            btn.setChecked(False)  # 默认全不选
+            btn.setStyleSheet(self._get_class_button_style(False))
+            btn.clicked.connect(lambda checked, cid=class_id: self._on_class_button_clicked(cid, checked))
+            btn.setMaximumWidth(80)
+            btn.setMaximumHeight(24)
+
+            self._class_buttons[class_id] = btn
+
+            current_row.addWidget(btn)
+
+            # 每行放5个按钮
+            if (class_id + 1) % 5 == 0:
+                flow_layout.addLayout(current_row)
+                current_row = QHBoxLayout()
+                current_row.setSpacing(4)
+
+        # 添加最后一行
+        if current_row.count() > 0:
+            flow_layout.addLayout(current_row)
+
+        flow_widget.setLayout(flow_layout)
+        scroll = QScrollArea()
+        scroll.setWidget(flow_widget)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.filter_layout.addWidget(scroll)
+
+        self._update_filter_count()
+        self._update_filter_buttons()
+
+    def _get_class_button_style(self, checked: bool) -> str:
+        """获取类别按钮样式"""
+        if checked:
+            return """
+                QPushButton {
+                    background-color: #4CAF50;
+                    color: white;
+                    border: none;
+                    border-radius: 4px;
+                    padding: 4px 8px;
+                    font-size: 12px;
+                }
+                QPushButton:hover {
+                    background-color: #45a049;
+                }
+            """
+        else:
+            return """
+                QPushButton {
+                    background-color: #e0e0e0;
+                    color: #333;
+                    border: none;
+                    border-radius: 4px;
+                    padding: 4px 8px;
+                    font-size: 12px;
+                }
+                QPushButton:hover {
+                    background-color: #d0d0d0;
+                }
+            """
+
+    def _update_filter_count(self):
+        """更新选中计数"""
+        total = len(self._class_buttons)
+        selected = sum(1 for btn in self._class_buttons.values() if btn.isChecked())
+        self.filter_count_label.setText(f"已选择: {selected}/{total}")
+
+    def _update_filter_buttons(self):
+        """更新按钮启用状态"""
+        enabled = app_config.filter.enabled
+        self.filter_search.setEnabled(enabled)
+        self._clear_search_btn.setEnabled(enabled)
+        self.select_all_btn.setEnabled(enabled)
+        self.deselect_all_btn.setEnabled(enabled)
+
+    def _on_filter_enabled_changed(self, state):
+        """过滤开关状态变化"""
+        enabled = (state == Qt.CheckState.Checked.value)
+        app_config.filter.enabled = enabled
+        self._update_filter_buttons()
+
+        # 禁用过滤时，恢复全选所有类别
+        if not enabled and hasattr(self, '_class_buttons'):
+            for btn in self._class_buttons.values():
+                btn.setChecked(True)
+                btn.setStyleSheet(self._get_class_button_style(True))
+            self._update_filter_count()
+            self._sync_filter_config()
+
+    def _on_filter_search_changed(self, text):
+        """搜索文本变化"""
+        self._search_text = text.lower()
+        self._apply_filter_search()
+
+    def _apply_filter_search(self):
+        """应用搜索过滤"""
+        if not hasattr(self, '_class_buttons'):
+            return
+
+        for class_id, btn in self._class_buttons.items():
+            class_name = self._class_names[class_id].lower()
+            if self._search_text and self._search_text not in class_name:
+                btn.hide()
+            else:
+                btn.show()
+
+    def _on_clear_search(self):
+        """清除搜索"""
+        self.filter_search.clear()
+
+    def _on_select_all(self):
+        """全选"""
+        for btn in self._class_buttons.values():
+            btn.setChecked(True)
+            btn.setStyleSheet(self._get_class_button_style(True))
+        self._update_filter_count()
+        self._sync_filter_config()
+
+    def _on_deselect_all(self):
+        """取消全选"""
+        for btn in self._class_buttons.values():
+            btn.setChecked(False)
+            btn.setStyleSheet(self._get_class_button_style(False))
+        self._update_filter_count()
+        self._sync_filter_config()
+
+    def _on_class_button_clicked(self, class_id: int, checked: bool):
+        """类别按钮点击"""
+        btn = self._class_buttons[class_id]
+        btn.setStyleSheet(self._get_class_button_style(checked))
+        self._update_filter_count()
+        self._sync_filter_config()
+
+    def _sync_filter_config(self):
+        """同步过滤配置到全局"""
+        selected = [cid for cid, btn in self._class_buttons.items() if btn.isChecked()]
+        app_config.filter.selected_classes = selected
+
     def _create_playback_group(self) -> QGroupBox:
         """创建播放控制分组"""
         group = QGroupBox("播放控制")
@@ -623,13 +873,17 @@ class ControlPanel(QWidget):
         """获取模型路径"""
         return self.model_path_edit.text().strip()
 
-    def update_model_status(self, status: str, is_loaded: bool, is_segment: bool = False):
+    def update_model_status(self, status: str, is_loaded: bool, is_segment: bool = False, class_names: list = None):
         """更新模型状态显示"""
         self.model_info_label.setText(status)
         self.model_info_label.setStyleSheet(
             "color: green;" if is_loaded else "color: gray;"
         )
         self.set_mask_visible(is_segment)
+        if is_loaded and class_names:
+            self.update_class_filter(class_names)
+        else:
+            self.update_class_filter([])
 
     def set_buttons_enabled(self, running: bool, paused: bool = False):
         """设置按钮状态"""
@@ -894,12 +1148,14 @@ class MainWindow(QMainWindow):
             return
 
         # 更新模型状态
-        class_count = len(self.video_thread.yolo_model.get_class_names())
+        class_names = self.video_thread.yolo_model.get_class_names()
+        class_count = len(class_names)
         seg_label = "-seg" if is_segment else ""
         self.control_panel.update_model_status(
             f"已加载{seg_label} ({class_count} 类)",
             True,
-            is_segment
+            is_segment,
+            class_names
         )
 
         # 应用当前配置

@@ -29,12 +29,14 @@ class SupervisionProcessor:
         annotator_config: AnnotatorConfig,
         tracker_config: TrackerConfig,
         zone_config: ZoneConfig,
-        filter_config: FilterConfig = None
+        filter_config: FilterConfig = None,
+        video_fps: float = 30.0
     ):
         self.annotator_config = annotator_config
         self.tracker_config = tracker_config
         self.zone_config = zone_config
         self.filter_config = filter_config or FilterConfig()
+        self.video_fps = video_fps
 
         # 初始化标注器
         self._init_annotators()
@@ -53,6 +55,11 @@ class SupervisionProcessor:
             'zone_total_enter': 0,
             'zone_total_exit': 0
         }
+
+        # 目标计时：每个 tracker_id 的首次出现帧号
+        self.track_start_frames = {}
+        # 当前帧计数
+        self.current_frame = 0
 
     def _init_annotators(self):
         """初始化标注器"""
@@ -107,6 +114,8 @@ class SupervisionProcessor:
         if hasattr(self, 'tracker') and self.tracker:
             self.tracker.reset()
         self.trace_history = {}
+        self.track_start_frames = {}
+        self.current_frame = 0
         self.zone_stats = {
             'line_crossing_in': 0,
             'line_crossing_out': 0,
@@ -245,6 +254,10 @@ class SupervisionProcessor:
         detections = self.filter_detections(detections)
         if self.tracker_config.enabled:
             detections = self.track_detections(detections)
+            # 记录新出现的跟踪目标首次帧号
+            if hasattr(detections, 'tracker_id') and detections.tracker_id is not None:
+                self._update_track_start_frames(detections)
+        self.current_frame += 1
 
         # 如果没有任何标注需求，直接返回原帧
         needs_annotation = (
@@ -255,6 +268,9 @@ class SupervisionProcessor:
             self.annotator_config.show_mask or
             (self.zone_config.zone_type != "none" and self.zone_config.zone_points)
         )
+        # 计时显示依赖标签，也算作标注需求
+        if self.annotator_config.show_duration:
+            needs_annotation = True
         if not needs_annotation:
             return frame.copy(), stats
 
@@ -340,15 +356,48 @@ class SupervisionProcessor:
         # 跟踪ID处理
         if hasattr(detections, 'tracker_id') and detections.tracker_id is not None:
             tracker_ids = detections.tracker_id
-            # 有有效跟踪ID的格式: "#id name conf"
             mask = tracker_ids >= 0
-            labels = np.empty(len(detections), dtype=object)
-            labels[mask] = "#" + tracker_ids[mask].astype(str) + " " + names[mask] + " " + conf_strs[mask]
-            labels[~mask] = names[~mask] + " " + conf_strs[~mask]
+
+            # 基础标签格式: "#id name conf"
+            base_labels = np.empty(len(detections), dtype=object)
+            base_labels[mask] = "#" + tracker_ids[mask].astype(str) + " " + names[mask] + " " + conf_strs[mask]
+            base_labels[~mask] = names[~mask] + " " + conf_strs[~mask]
+
+            # 追加持续时间（如果启用计时）
+            if self.annotator_config.show_duration:
+                durations = self._get_track_durations(tracker_ids)
+                labels = np.empty(len(detections), dtype=object)
+                labels[mask] = base_labels[mask] + " " + durations[mask]
+                labels[~mask] = base_labels[~mask]
+            else:
+                labels = base_labels
         else:
             labels = names + " " + conf_strs
 
         return labels.tolist()
+
+    def _update_track_start_frames(self, detections: Detections):
+        """记录新出现的跟踪目标首次帧号"""
+        if not hasattr(detections, 'tracker_id') or detections.tracker_id is None:
+            return
+        for tid in detections.tracker_id:
+            if tid >= 0 and tid not in self.track_start_frames:
+                self.track_start_frames[tid] = self.current_frame
+
+    def _get_track_durations(self, tracker_ids) -> np.ndarray:
+        """计算每个跟踪目标的持续时间，返回 MM:SS 格式数组"""
+        fps = getattr(self, 'video_fps', 30)
+        durations = np.empty(len(tracker_ids), dtype=object)
+        for i, tid in enumerate(tracker_ids):
+            if tid >= 0 and tid in self.track_start_frames:
+                elapsed_frames = self.current_frame - self.track_start_frames[tid]
+                seconds = elapsed_frames / fps
+                minutes = int(seconds // 60)
+                secs = int(seconds % 60)
+                durations[i] = f"{minutes:02d}:{secs:02d}"
+            else:
+                durations[i] = "00:00"
+        return durations
 
     def _collect_stats(self, detections: Detections) -> dict:
         """收集统计信息"""

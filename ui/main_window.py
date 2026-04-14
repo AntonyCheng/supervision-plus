@@ -47,7 +47,8 @@ class VideoThread(QThread):
             app_config.annotator,
             app_config.tracker,
             app_config.zone,
-            app_config.filter
+            app_config.filter,
+            video_fps=getattr(self.video_source, 'fps', 30.0) or 30.0
         )
         self.frame_count = 0
         self.skip_frames = 1
@@ -68,6 +69,7 @@ class VideoThread(QThread):
                     app_config.video.file_path = source_path
                 else:
                     app_config.video.stream_url = source_path
+                self.sv_processor.video_fps = getattr(self.video_source, 'fps', 30.0) or 30.0
             return success
         except Exception as e:
             logger.error(f"打开视频源失败: {e}")
@@ -371,6 +373,11 @@ class ControlPanel(QWidget):
         self.show_trace_cb.setChecked(app_config.annotator.show_trace)
         self.show_trace_cb.stateChanged.connect(self._on_trace_changed)
         row2_layout.addWidget(self.show_trace_cb)
+
+        self.show_duration_cb = QCheckBox("计时器")
+        self.show_duration_cb.setChecked(app_config.annotator.show_duration)
+        self.show_duration_cb.stateChanged.connect(self._on_duration_changed)
+        row2_layout.addWidget(self.show_duration_cb)
         layout.addLayout(row2_layout)
 
         # 第三行
@@ -788,6 +795,7 @@ class ControlPanel(QWidget):
         app_config.annotator.show_heatmap = self.show_heatmap_cb.isChecked()
         app_config.annotator.show_trace = self.show_trace_cb.isChecked()
         app_config.annotator.show_mask = self.show_mask_cb.isChecked()
+        app_config.annotator.show_duration = self.show_duration_cb.isChecked()
 
     def _on_trace_changed(self, state: int):
         """轨迹线勾选变化 - 自动启用目标跟踪"""
@@ -795,6 +803,15 @@ class ControlPanel(QWidget):
             if not self.enable_tracker_cb.isChecked():
                 self.enable_tracker_cb.setChecked(True)
                 app_config.tracker.enabled = True
+        self._on_annotator_changed()
+
+    def _on_duration_changed(self, state: int):
+        """计时器勾选变化 - 自动启用目标跟踪"""
+        if state:  # 勾选时
+            if not self.enable_tracker_cb.isChecked():
+                self.enable_tracker_cb.setChecked(True)
+                app_config.tracker.enabled = True
+        app_config.annotator.show_duration = bool(state)
         self._on_annotator_changed()
 
     def _on_thickness_changed(self, value: int):

@@ -25,6 +25,7 @@ class AnnotatorConfig:
     show_heatmap: bool = False  # 显示热力图
     show_trace: bool = False  # 显示轨迹
     show_mask: bool = False  # 显示分割掩码
+    show_duration: bool = False  # 显示目标持续时间
     box_thickness: int = 2  # 框的线宽
     box_style: str = "box"  # 框样式: box, round_box, corner, circle, triangle, ellipse, percentage_bar
     label_font_size: float = 0.5  # 标签字体大小
